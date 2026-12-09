@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.2.2 (draft, not released)
+## v0.2.2 (2026-12-10)
 
 - The judge's answer cap is now a setting, `judge.max_tokens` (default 10000, was 200), and so is the cap on each replayed answer, `answer.max_tokens` (default 16000, was 6000). A built-in question set keeps its own answer cap unless you set `answer.max_tokens`. With no cap, a reasoning judge (Nemotron) used up to 4,569 tokens on real tasks. At 200 most judge answers on real tasks came back empty or cut off, and at 6000 long answers with the skill were cut off and then marked down by the judge.
 - A call that stops at its cap is reported as that. A run where the judge ran out of room says "Judge failed: it ran out of room on N of M pairs (cap 10000 tokens). Raise judge.max_tokens" and its next step is "Raise judge.max_tokens, then ask again". Answers cut off at the cap get their own line: "N answers were cut off at the answer cap (16000 tokens). Raise answer.max_tokens". A judge that gives no readable answer below its cap still gets "Check judge.model". A provider's "length" stop reason counts too, if Hermes passes it on.
