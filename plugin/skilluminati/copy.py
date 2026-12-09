@@ -133,6 +133,25 @@ NEXT_NO_HISTORY = "Not enough history to call it. Use the skill on more work, th
 FLAG_PARTIAL = "Partial: the run stopped early"
 FLAG_UNREAD = "Judge failed: it gave no readable answer on {n} of {total} pairs. Check judge.model"
 NEXT_CHECK_JUDGE = "Check the judge setting (judge.model), then ask again."
+#: The judge or an answer stopped at its token cap (output tokens reached ``max_tokens``, or the
+#: provider said it stopped for length). The cause is the cap, not the model, so say which setting.
+FLAG_UNREAD_CAPPED = ("Judge failed: it ran out of room on {n} of {total} pairs (cap {cap} tokens). "
+                      "Raise judge.max_tokens")
+#: Added to FLAG_UNREAD_CAPPED when some unread pairs were not at the cap.
+FLAG_UNREAD_REST = ". It gave no readable answer on {n} more. Check judge.model"
+FLAG_JUDGE_CAPPED = "The judge ran out of room on {n} {pairs} (cap {cap} tokens). Raise judge.max_tokens"
+FLAG_ANSWERS_CAPPED = "{n} {answers} cut off at the answer cap ({cap} tokens). Raise answer.max_tokens"
+NEXT_RAISE_JUDGE_CAP = "Raise judge.max_tokens, then ask again."
+#: Self-test row for the judge room check (selftest.judge_room).
+SELFTEST_ROOM_NAME = "Judge room (cap {cap} tokens)"
+#: Title lead when the judge room row fails: the self-test as a whole has failed.
+SELFTEST_ROOM_FAILED = "failed, the judge has too little room (raise judge.max_tokens);"
+SELFTEST_ROOM_OK = "Enough"
+SELFTEST_ROOM_SHORT = "Too small"
+SELFTEST_ROOM_OK_DETAIL = "longest judge answer {longest} tokens"
+SELFTEST_ROOM_HIT = "the judge ran out of room on {n} of {total} calls. Raise judge.max_tokens"
+SELFTEST_ROOM_LOW = ("below {floor}, the least that fitted judge answers on real tasks. "
+                     "Raise judge.max_tokens")
 #: Shown once under a recommendation: the tool only advises.
 NEXT_NOTE = "Skilluminati never deletes or edits a skill."
 
@@ -401,4 +420,25 @@ RUN_DONE_SELFTEST = "the self-test"
 
 # --- W4 gate 2 ---
 JUDGE_FAILED_TAG = "Judge failed"
-JUDGE_FAILED_TIP = "The judge gave no readable answer on most pairs, so this run says nothing about the skill. Check judge.model."
+JUDGE_FAILED_TIP = ("The judge gave no readable answer on most pairs, so this run says nothing about the skill. "
+                    "If it ran out of room, raise judge.max_tokens; otherwise check judge.model.")
+
+
+def answers_capped_text(n: int, cap: int) -> str:
+    """"2 answers were cut off at the answer cap (16000 tokens). Raise answer.max_tokens"."""
+    return FLAG_ANSWERS_CAPPED.format(n=n, answers="answer was" if n == 1 else "answers were", cap=cap)
+
+
+def judge_capped_text(n: int, cap: int) -> str:
+    """"The judge ran out of room on 3 pairs (cap 1024 tokens). Raise judge.max_tokens"."""
+    return FLAG_JUDGE_CAPPED.format(n=n, pairs="pair" if n == 1 else "pairs", cap=cap)
+
+
+def unread_text(unread: int, total: int, capped: int = 0, cap: int | None = None) -> str:
+    """The "Judge failed" flag: the cap wording for pairs where the judge hit its cap, the old
+    "Check judge.model" wording for the rest."""
+    if capped <= 0 or not cap:
+        return FLAG_UNREAD.format(n=unread, total=total)
+    text = FLAG_UNREAD_CAPPED.format(n=capped, total=total, cap=cap)
+    rest = unread - capped
+    return text + (FLAG_UNREAD_REST.format(n=rest) if rest > 0 else "")

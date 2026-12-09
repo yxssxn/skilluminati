@@ -190,7 +190,11 @@ def _verdict_facts(result: Mapping[str, Any], run_dir: Optional[Path], skill: Op
     if next_key == "run_more" and s.get("unused_tasks") == 0:  # every task in the history was used
         next_key, next_text, next_n = "more_history", sb_copy.NEXT_NO_HISTORY, None
     if any(f.get("key") == "judge_unread" for f in flags):  # gate 2: the judge, not the skill, failed
-        next_key, next_text, next_n = "check_judge", sb_copy.NEXT_CHECK_JUDGE, None
+        # the stored step says whether to raise judge.max_tokens or check judge.model
+        stored = (rec.get("next_step") or {}) if isinstance(rec.get("next_step"), Mapping) else {}
+        keep = stored.get("key") == "check_judge" and stored.get("text") in (sb_copy.NEXT_CHECK_JUDGE,
+                                                                               sb_copy.NEXT_RAISE_JUDGE_CAP)
+        next_key, next_text, next_n = "check_judge", stored["text"] if keep else sb_copy.NEXT_CHECK_JUDGE, None
     t = result.get("totals") or {}
     lean = rec.get("lean") if isinstance(rec.get("lean"), Mapping) else {}
     capped = lean.get("strength") if lean.get("capped_from") else None  # held at Plausible (tool-driven)
@@ -539,10 +543,33 @@ def _selftest_facts(result: Mapping[str, Any], run_dir: Optional[Path]) -> Optio
         })
     checked = [r for r in rows if r["expected"] is not None]
     passed = sum(1 for r in rows if r["expected"] is True)
+    # The judge room row is shown in the table but kept out of the planted-skill count: when it
+    # fails, the title says the self-test failed (``_selftest_title``).
+    room = judge_room_row(run.get("judge_room"))
+    if room:
+        rows.append(room)
     t = run.get("totals") or {}
     return {"run": name, "model": model, "rows": rows, "passed": passed, "checked": len(checked),
+            "room_ok": room["expected"] if room else None,
             "calls": _int(t.get("calls")), "tokens": _int(t.get("total_tokens")), "minutes": t.get("minutes"),
             "stopped": run.get("stopped_early")}
+
+
+def judge_room_row(room: Any) -> Optional[dict[str, Any]]:
+    """The self-test's judge room row (``selftest.judge_room``), or None for runs saved before it.
+    A judge that ran out of room, or a cap below the floor, fails the row."""
+    if not isinstance(room, Mapping) or not isinstance(room.get("ok"), bool):
+        return None
+    hit, low = _int(room.get("at_cap")), bool(room.get("too_low"))
+    parts = []
+    if hit:
+        parts.append(sb_copy.SELFTEST_ROOM_HIT.format(n=hit, total=_int(room.get("calls"))))
+    if low:
+        parts.append(sb_copy.SELFTEST_ROOM_LOW.format(floor=_int(room.get("floor"))))
+    detail = "; ".join(parts) or sb_copy.SELFTEST_ROOM_OK_DETAIL.format(longest=_int(room.get("longest")))
+    return {"name": sb_copy.SELFTEST_ROOM_NAME.format(cap=_int(room.get("cap"))),
+            "verdict": sb_copy.SELFTEST_ROOM_OK if room["ok"] else sb_copy.SELFTEST_ROOM_SHORT,
+            "expected": room["ok"], "detail": detail}
 
 
 def selftest_facts(result: Mapping[str, Any], run_dir: Optional[Path] = None) -> Optional[dict[str, Any]]:
@@ -554,10 +581,14 @@ def _yes(v: Any) -> str:
     return "Yes" if v is True else "No" if v is False else "Not checked"
 
 
+def _room_failed(f: Mapping[str, Any]) -> str:
+    return sb_copy.SELFTEST_ROOM_FAILED + " " if f.get("room_ok") is False else ""
+
+
 def _selftest_title(f: Mapping[str, Any]) -> str:
     if f["stopped"]:
         return f"Skilluminati self-test ({f['run']}): stopped early, {f['passed']} of {f['checked']} as expected so far"
-    return f"Skilluminati self-test ({f['run']}): {f['passed']} of {f['checked']} as expected"
+    return f"Skilluminati self-test ({f['run']}): {_room_failed(f)}{f['passed']} of {f['checked']} as expected"
 
 
 def selftest_markdown(f: Mapping[str, Any]) -> str:
@@ -638,7 +669,7 @@ def headline(run_dir: Path) -> Optional[str]:
             return None
         if f["stopped"]:
             return f"Skilluminati self-test: stopped early, {f['passed']} of {f['checked']} as expected so far."
-        return f"Skilluminati self-test: {f['passed']} of {f['checked']} as expected."
+        return f"Skilluminati self-test: {_room_failed(f)}{f['passed']} of {f['checked']} as expected."
     f = _verdict_facts(result, run_dir, run_skill(run_dir.name))
     if f is None:
         return f"Skilluminati: no verdict for {run_skill(run_dir.name) or 'this skill'}."

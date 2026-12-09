@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.2.2 (draft, not released)
+
+- The judge's answer cap is now a setting, `judge.max_tokens` (default 10000, was 200), and so is the cap on each replayed answer, `answer.max_tokens` (default 16000, was 6000). A built-in question set keeps its own answer cap unless you set `answer.max_tokens`. With no cap, a reasoning judge (Nemotron) used up to 4,569 tokens on real tasks. At 200 most judge answers on real tasks came back empty or cut off, and at 6000 long answers with the skill were cut off and then marked down by the judge.
+- A call that stops at its cap is reported as that. A run where the judge ran out of room says "Judge failed: it ran out of room on N of M pairs (cap 10000 tokens). Raise judge.max_tokens" and its next step is "Raise judge.max_tokens, then ask again". Answers cut off at the cap get their own line: "N answers were cut off at the answer cap (16000 tokens). Raise answer.max_tokens". A judge that gives no readable answer below its cap still gets "Check judge.model". A provider's "length" stop reason counts too, if Hermes passes it on.
+- The self-test judges with the same cap as a real test and has a new "Judge room" row. It fails when any judge call stops at its cap or the cap is below 8192, and the title then says the self-test failed. The planted tasks are short, so a too-small cap used to pass here and fail on real tasks. The quick self-test still makes 108 calls.
+- The judge guide says to run `/skilluminati selftest` after changing `judge.model` before trusting a result, and that a judge from the same maker as the tested model is still grading its own family's answers, with no flag.
+- The bundled skill and the code say what `hermes chat -q "/skilluminati <skill>"` really does: it returns at once and the run goes on in the Hermes gateway. Watch for `report.md` in the run folder or call `skilluminati_result`.
+- Call logs record each call's token cap (`max_tokens`) and, when given, the provider's stop reason.
+
 ## v0.2.1 (15 Nov 2026)
 
 - A run cut off by a Hermes restart is now closed on the next start or `/skilluminati last`: its progress log ends with "Interrupted: Hermes stopped during this run" and a NOTE.txt says nothing was saved. Pools and saved verdicts are not touched.

@@ -27,6 +27,10 @@ key                    meaning                                             defau
 ``harm_judge.model``   model that asks the HARM question (self-test)       ``judge.model``
 ``harm_judge.provider`` its provider                                       ``judge.provider``
 ``max_calls``          ceiling on calls for any one command                ``400``
+``judge.max_tokens``   longest judge answer, in tokens                     ``10000``
+``answer.max_tokens``  longest replayed answer, in tokens                  ``16000`` (a built-in
+                                                                           question set keeps its
+                                                                           own unless this is set)
 =====================  ==================================================  =====================
 
 Any model or provider other than the active one needs the operator's opt-in under
@@ -120,6 +124,38 @@ def max_calls(ctx: Any) -> int:
     except (TypeError, ValueError):
         n = DEFAULT_MAX_CALLS
     return max(1, n)
+
+
+#: Token caps. The judge's answer is a short JSON verdict, but on real tasks it ran to 862 tokens
+#: (Opus) and a reasoning judge spends more on thinking: at 200 most answers came back empty or
+#: cut off. 6000 cut off long answers with the skill, and the judge then marked them down.
+DEFAULT_JUDGE_MAX_TOKENS = 10000
+DEFAULT_ANSWER_MAX_TOKENS = 16000
+
+
+def _tokens_setting(ctx: Any, key: str) -> Optional[int]:
+    """A whole-number token cap from settings (``judge.max_tokens``, ``answer.max_tokens``), or None
+    when unset or not a positive number."""
+    raw = _setting(ctx, key)
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        n = int(str(raw).strip().replace(",", "").replace("_", ""))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def judge_max_tokens(ctx: Any) -> int:
+    """The ``judge.max_tokens`` setting, default ``DEFAULT_JUDGE_MAX_TOKENS``."""
+    return _tokens_setting(ctx, "judge.max_tokens") or DEFAULT_JUDGE_MAX_TOKENS
+
+
+def answer_max_tokens(ctx: Any, limits: Optional[Mapping[str, Any]] = None) -> int:
+    """The answer cap: the ``answer.max_tokens`` setting when set, else a built-in question set's
+    own cap (``packs.answer_limits``), else ``DEFAULT_ANSWER_MAX_TOKENS``."""
+    return (_tokens_setting(ctx, "answer.max_tokens") or (limits or {}).get("subject_max_tokens")
+            or DEFAULT_ANSWER_MAX_TOKENS)
 
 
 def _read_config() -> Optional[Mapping[str, Any]]:
@@ -264,9 +300,15 @@ def blocked_text(ctx: Any) -> Optional[str]:
 # ── background runs and stop ─────────────────────────────────────────────────
 #
 # The command itself only posts a popup line, starts a thread and returns. The thread does the slow
-# work and edits the popup every few seconds. With no chat to post into (``hermes chat -q``, a test)
-# the run happens in the foreground instead and the command returns the report. One run at a time
-# per process; ``/skilluminati stop`` sets the run's stop flag, so no new call starts.
+# work and edits the popup every few seconds. Only when the session cannot take posted messages
+# (``ctx.post_message`` missing or refusing, as in the unit tests) and is not Desktop or the TUI
+# does the run happen in the foreground, with the command returning the report.
+# ``hermes chat -q "/skilluminati <skill>"`` is NOT that case: the CLI hands the command to the
+# gateway, which starts the run in its own process and returns at once; the run goes on in the
+# gateway after the CLI exits. Watch the run folder
+# (``HERMES_HOME/plugin-data/skilluminati/runs/<stamp>-verdict-<skill>/``, where ``report.md``
+# appears at the end) or call the ``skilluminati_result`` tool. One run at a time per process;
+# ``/skilluminati stop`` sets the run's stop flag, so no new call starts.
 
 PROGRESS_EVERY_S = 8.0
 STOP_REASON = "you ran /skilluminati stop"
@@ -608,7 +650,7 @@ def selftest_plan(ctx: Any, full: bool) -> dict[str, Any]:
     return {"run": run, "routes": r, "plan": p, "n_tasks": n_tasks, "cap": cap,
             "fits": p["total"] <= cap, "tokens": p["total"] * TOKENS_PER_CALL["selftest"],
             "minutes": minutes_estimate(p["total"], "selftest", SELFTEST_WORKERS),
-            "cells": st.run_cells(run), "active_model": active_model_id()}
+            "cells": st.run_cells(run), "active_model": active_model_id(), "judge_max_tokens": judge_max_tokens(ctx)}
 
 
 def _fixture_tasks() -> list[dict[str, Any]]:
@@ -647,7 +689,8 @@ def run_selftest(ctx: Any, args: list[str], *, session_id: str = "") -> str:
     def work() -> Path:
         out_dir = sb_paths.new_run_dir(f"selftest-{pl['run']}", _stamp())
         test = st.SelfTest(guard, fixtures_dir=sb_paths.FIXTURES_DIR, out_dir=out_dir, run=pl["run"],
-                           routes=pl["routes"], cap=pl["plan"]["total"], log=_progress(out_dir))
+                           routes=pl["routes"], cap=pl["plan"]["total"], log=_progress(out_dir),
+                           judge_max_tokens=pl.get("judge_max_tokens"))
         for name in (f"prompts-{pl['run']}.jsonl", f"calls-{pl['run']}.jsonl"):
             sb_paths.private_file(out_dir / name)
         result = test.run()
@@ -804,7 +847,8 @@ def verdict_plan(ctx: Any, skill: str, source: str = "auto") -> dict[str, Any]:
             "min": max(commands.min_tasks(), sb_verdict.MIN_TESTS), "cap": max_calls(ctx), "routes": routes(ctx),
             "names_loaded": len(names), "tokens": verdict_tokens(tasks, n_aa, skill_chars(skill)),
             "minutes": minutes_estimate(total, "verdict", VERDICT_WORKERS, limits.get("seconds_per_call")),
-            "limits": limits, "active_model": active_model_id()}
+            "limits": limits, "active_model": active_model_id(),
+            "judge_max_tokens": judge_max_tokens(ctx), "answer_max_tokens": answer_max_tokens(ctx, limits)}
 
 
 def answer_limits(skill: str) -> dict[str, Any]:
@@ -888,14 +932,18 @@ def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard)
     r = pl["routes"]
     # A built-in question set brings its own copy of the skill; a history run uses your installed one.
     skills_dir = packs.PACKS_DIR / skill if pl.get("source") == "pack" else realrun.skill_home(skill)
-    limits = {k: v for k, v in (pl.get("limits") or {}).items() if k != "seconds_per_call"}
+    limits = {k: v for k, v in (pl.get("limits") or {}).items()
+              if k not in ("seconds_per_call", "subject_max_tokens", "judge_max_tokens")}
     cfg = realrun.RealRunConfig(
         skills=(skill,), skills_dir=skills_dir, fixtures_dir=sb_paths.FIXTURES_DIR,
         strict_path=strict_path, frozen_path=frozen_path, names_path=sb_paths.names_path(),
         tracked_dir=out_dir, private_dir=out_dir, provider=r["subject"]["provider"],
         subject_model=r["subject"]["model"], judge_model=r["job"]["model"], judge_provider=r["job"]["provider"],
         cap=pl["total"], tasks_per_skill=TASK_LIMIT, aa_tasks=pl["n_aa"], workers=VERDICT_WORKERS,
-        tasks=list(pl["tasks"]), **limits)
+        tasks=list(pl["tasks"]),
+        subject_max_tokens=pl.get("answer_max_tokens") or (pl.get("limits") or {}).get("subject_max_tokens")
+        or DEFAULT_ANSWER_MAX_TOKENS,
+        judge_max_tokens=pl.get("judge_max_tokens") or DEFAULT_JUDGE_MAX_TOKENS, **limits)
     runner = realrun.RealRunner(guard, cfg, log=_progress(out_dir))
     results = runner.run()
     results["counts"] = {k: pl["counts"].get(k) for k in ("uses", "eligible", "tested")}
@@ -917,6 +965,8 @@ def _verdict_work(pl: Mapping[str, Any], skill: str, guard: sb_llm.CommandGuard)
                 logger.exception("skilluminati: pool not updated")
                 pool = None
             if pool:
+                # this run's cut-off answers are news about this run: keep the flag on the pooled verdict
+                realrun.add_cap_flags(pool.get("recommendation"), summary.get("caps") or {})
                 summary["pool"] = pool
                 summary = dict(sb_evidence.effective(summary))
                 results["per_skill"][skill]["pool"] = pool
@@ -1011,10 +1061,18 @@ def mark_judge_unread(summary: dict[str, Any]) -> bool:
     rec = summary.get("recommendation")
     if not unread or not isinstance(rec, dict):
         return bool(unread)
+    caps = summary.get("caps") if isinstance(summary.get("caps"), Mapping) else {}
+    capped = min(unread[0], int(caps.get("unread_capped") or 0))
+    cap = caps.get("judge_cap") if capped else None
     flags = rec.setdefault("flags", [])
     if not any(isinstance(f, Mapping) and f.get("key") == FLAG_UNREAD_KEY for f in flags):
-        flags.append({"key": FLAG_UNREAD_KEY, "text": sb_copy.FLAG_UNREAD.format(n=unread[0], total=unread[1])})
-    rec["next_step"] = {"key": "check_judge", "text": sb_copy.NEXT_CHECK_JUDGE, "n": None}
+        # the cap line goes into the "Judge failed" flag, so the separate judge_capped flag goes
+        flags[:] = [f for f in flags if not (capped and isinstance(f, Mapping) and f.get("key") == "judge_capped")]
+        flags.append({"key": FLAG_UNREAD_KEY, "text": sb_copy.unread_text(unread[0], unread[1], capped, cap)})
+    # most unread pairs at the cap: the cap, not the judge model, is the thing to change
+    raise_cap = bool(capped) and capped * 2 >= unread[0]
+    rec["next_step"] = {"key": "check_judge", "n": None,
+                        "text": sb_copy.NEXT_RAISE_JUDGE_CAP if raise_cap else sb_copy.NEXT_CHECK_JUDGE}
     return True
 
 

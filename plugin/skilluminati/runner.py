@@ -177,7 +177,7 @@ class RunConfig:
     skill_name: str = SKILL_NAME
     cap: int = HARD_CAP
     subject_max_tokens: int = 600
-    judge_max_tokens: int = 200
+    judge_max_tokens: int = 10000
     subject_temperature: Optional[float] = None  # provider default: the real agent's behaviour
     judge_temperature: float = 0.0
     timeout_s: float = 120.0

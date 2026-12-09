@@ -41,7 +41,8 @@ class BundledSkill(unittest.TestCase):
     def test_skill_file_says_the_right_things(self) -> None:
         text = SKILL_MD.read_text(encoding="utf-8")
         self.assertTrue(text.startswith("---\nname: skilluminati\n"))
-        for word in ("skilluminati_result", "skilluminati_estimate", "exactly as returned", "Never start one yourself"):
+        for word in ("skilluminati_result", "skilluminati_estimate", "exactly as returned",
+                     "only when the user has said to", "returns at once", "report.md"):
             self.assertIn(word, text)
         desc = text.split("description:", 1)[1].split("\n", 1)[0].strip().strip('"')
         self.assertLessEqual(len(desc), 80, desc)

@@ -175,7 +175,8 @@ class ReadmeTests(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         self.assertNotIn("judge.provider:", text)
         settings = _nested(blocks[0])["plugins"]["entries"]["skilluminati"]["settings"]
-        self.assertEqual(set(settings["judge"]), {"provider", "model"})
+        self.assertEqual(set(settings["judge"]), {"provider", "model", "max_tokens"})  # v0.2.2: max_tokens
+        self.assertEqual(set(settings["answer"]), {"max_tokens"})
         self.assertEqual(set(settings["harm_judge"]), {"provider", "model"})
 
 

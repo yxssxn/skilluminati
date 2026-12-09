@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
+from . import copy as sb_copy
 from . import cost as sb_cost, judge as sb_judge, llm as sb_llm, paths as sb_paths, recommend as sb_recommend, redact as sb_redact, replay, runner as sb_runner, stats, verdict as sb_verdict
 
 TASKS_PER_SKILL = 12
@@ -62,7 +63,7 @@ REPLAY_NOTE = replay.REPLAY_NOTE  # one text for real runs and the self-test
 #: Tracked-log fields. No text field is ever written here (asserted by ``tracked_row``).
 TRACKED_FIELDS = ("index", "ts", "role", "skill", "mode", "arm", "task_hash", "requested_provider", "requested_model",
                   "provider", "model", "input_tokens", "output_tokens", "total_tokens", "cache_read_tokens",
-                  "latency_s", "ok", "error_type", "error")
+                  "latency_s", "ok", "error_type", "error", "max_tokens", "finish_reason")
 TEXT_FIELDS_FORBIDDEN = ("text", "messages", "prompt", "response_text", "content", "answer", "user_turn", "system_prompt",
                          "purpose", "reason")
 
@@ -276,6 +277,50 @@ unread = sb_judge.unread
 UNREAD_ERROR = "judge gave no readable answer"
 
 
+#: Flag keys for calls that stopped at their token cap (see ``add_cap_flags``).
+FLAG_JUDGE_CAPPED_KEY = "judge_capped"
+FLAG_ANSWERS_CAPPED_KEY = "answers_capped"
+
+
+def cap_counts(pairs: list[dict[str, Any]], calls: list[dict[str, Any]], *, judge_cap: Optional[int],
+               answer_cap: Optional[int]) -> dict[str, Any]:
+    """How many calls of a skill's pairs stopped at their token cap (``llm.at_cap``: output tokens
+    reached the cap, or the provider said it stopped for length). ``unread_capped`` counts the
+    unread pairs (judge answer not readable) where a judge call hit the cap: the cap, not the judge
+    model, is the likely cause there. ``answers`` counts subject answers that hit the answer cap."""
+    judge_cap = judge_cap if isinstance(judge_cap, int) and not isinstance(judge_cap, bool) else None
+    answer_cap = answer_cap if isinstance(answer_cap, int) and not isinstance(answer_cap, bool) else None
+
+    def capped(c: dict[str, Any], cap: Optional[int]) -> bool:
+        return sb_llm.at_cap(c.get("output_tokens"), c.get("max_tokens") or cap, c.get("finish_reason") or "")
+    judge_hit = {c.get("task_hash") for c in calls if c.get("role") == "judge" and capped(c, judge_cap)}
+    answers = sum(1 for c in calls if c.get("role") == "subject" and c.get("ok") and capped(c, answer_cap))
+    unread_pairs = [p for p in pairs if p.get("error") == UNREAD_ERROR]
+    return {"judge_cap": judge_cap, "answer_cap": answer_cap,
+            "judge_calls": sum(1 for c in calls if c.get("role") == "judge" and capped(c, judge_cap)),
+            "judge_pairs": sum(1 for p in pairs if p.get("task_hash") in judge_hit),
+            "unread_capped": sum(1 for p in unread_pairs if p.get("task_hash") in judge_hit),
+            "answers": answers}
+
+
+def add_cap_flags(recommendation: Any, caps: dict[str, Any]) -> None:
+    """Plain flags for calls cut off at their cap: \"N answers were cut off at the answer cap
+    (16000 tokens). Raise answer.max_tokens\" and, for unread pairs where the judge hit its cap,
+    \"The judge ran out of room on N pairs (cap 1024 tokens). Raise judge.max_tokens\". When the
+    judge read fewer than half the pairs, ``run.mark_judge_unread`` folds the judge line into the
+    \"Judge failed\" flag."""
+    if not isinstance(recommendation, dict):
+        return
+    flags = recommendation.setdefault("flags", [])
+    have = {f.get("key") for f in flags if isinstance(f, dict)}
+    if caps.get("answers") and FLAG_ANSWERS_CAPPED_KEY not in have:
+        flags.append({"key": FLAG_ANSWERS_CAPPED_KEY, "n": caps["answers"],
+                      "text": sb_copy.answers_capped_text(caps["answers"], caps["answer_cap"])})
+    if caps.get("unread_capped") and FLAG_JUDGE_CAPPED_KEY not in have:
+        flags.append({"key": FLAG_JUDGE_CAPPED_KEY, "n": caps["unread_capped"],
+                      "text": sb_copy.judge_capped_text(caps["unread_capped"], caps["judge_cap"])})
+
+
 def wlt(pairs: list[dict[str, Any]]) -> dict[str, int]:
     c = {"wins": 0, "losses": 0, "ties": 0, "errors": 0}
     for p in pairs:
@@ -312,8 +357,8 @@ class RealRunConfig:
     tasks_per_skill: int = TASKS_PER_SKILL
     aa_tasks: int = AA_TASKS
     #: Room for a full answer. Opus counts its hidden thinking against this, so 800 cut answers short.
-    subject_max_tokens: int = 6000
-    judge_max_tokens: int = 200
+    subject_max_tokens: int = 16000
+    judge_max_tokens: int = 10000
     #: Longest visible answer before it counts as runaway (packs.answer_limits raises it for web pages).
     runaway_max_chars: int = sb_llm.RUNAWAY_MAX_CHARS
     subject_temperature: Optional[float] = None
@@ -428,7 +473,8 @@ class RealRunner:
                "provider": rec.provider, "model": rec.model, "input_tokens": rec.input_tokens,
                "output_tokens": rec.output_tokens, "total_tokens": rec.total_tokens,
                "cache_read_tokens": rec.cache_read_tokens, "latency_s": rec.latency_s, "ok": rec.ok,
-               "error_type": rec.error_type, "error": rec.error}
+               "error_type": rec.error_type, "error": rec.error, "max_tokens": max_tokens,
+               "finish_reason": rec.extra.get("finish_reason") or None}
         tracked = tracked_row(row)
         with self._lock:
             self.calls.append(tracked)
@@ -610,6 +656,14 @@ class RealRunner:
                        if judge_stats["decisive_judgements"] else None)
         subj = [c for c in calls if c["role"] == "subject"]
         jud = [c for c in calls if c["role"] == "judge"]
+        caps = cap_counts(pairs, calls, judge_cap=self.cfg.judge_max_tokens, answer_cap=self.cfg.subject_max_tokens)
+        recommendation = sb_recommend.recommend(
+            label, wins=combined["wins"], losses=combined["losses"], ties=combined["ties"],
+            low=combined["low"] if v.n_decisive else None, high=combined["high"] if v.n_decisive else None,
+            tasks_to_settle=v.tasks_to_settle, heavy=heavy, verdict_model=self.cfg.subject_model, lean=lean,
+            active_model=self.cfg.subject_model, job_first_share=first_share,
+            judge_model=self.cfg.judge_model, tools=tools)
+        add_cap_flags(recommendation, caps)
         return {
             "skill": skill, "skill_path": self.skill_paths[skill], "purpose_chars": len(self.purposes[skill]),
             "skill_redaction_counts": self.skill_redaction[skill],
@@ -622,12 +676,8 @@ class RealRunner:
             # a cost flag beside the label, never part of it (label wording is verdict.py's).
             "heavy": heavy,
             # every result is a recommendation with caveats. Added beside the old fields, none removed.
-            "recommendation": sb_recommend.recommend(
-                label, wins=combined["wins"], losses=combined["losses"], ties=combined["ties"],
-                low=combined["low"] if v.n_decisive else None, high=combined["high"] if v.n_decisive else None,
-                tasks_to_settle=v.tasks_to_settle, heavy=heavy, verdict_model=self.cfg.subject_model, lean=lean,
-                active_model=self.cfg.subject_model, job_first_share=first_share,
-                judge_model=self.cfg.judge_model, tools=tools),
+            "recommendation": recommendation,
+            "caps": caps,  # answers and judge answers that stopped at their token cap
             "tools": tools,
             "stamp": {"model": self.cfg.subject_model, "judge": self.cfg.judge_model, "judge_mode": self.cfg.judge_mode,
                       "date": dt.date.today().isoformat(), "test_type": "single-call replay"},

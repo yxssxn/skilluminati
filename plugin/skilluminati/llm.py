@@ -99,6 +99,33 @@ def check_subject(rec: "CallRecord", max_tokens: Optional[int], where: str,
     return rec
 
 
+#: Finish/stop reasons a provider gives when it stopped at the output cap.
+LENGTH_REASONS = frozenset({"length", "max_tokens", "max_output_tokens", "model_length"})
+
+
+def finish_reason(result: Any) -> str:
+    """The provider's finish or stop reason when the host passes one on, else \"\". The host's
+    ``PluginLlmCompleteResult`` has no such field today; this reads it if a later host adds one,
+    on the result or in its ``audit`` dict."""
+    for src in (result, getattr(result, "audit", None)):
+        for key in ("finish_reason", "stop_reason"):
+            v = src.get(key) if isinstance(src, dict) else getattr(src, key, None)
+            if isinstance(v, str) and v.strip():
+                return v.strip().lower()
+    return ""
+
+
+def at_cap(output_tokens: Any, max_tokens: Optional[int], reason: Any = "") -> bool:
+    """True when a call stopped at its token cap: output tokens reached ``max_tokens``, or the
+    provider's finish reason says length."""
+    if isinstance(reason, str) and reason.strip().lower() in LENGTH_REASONS:
+        return True
+    try:
+        return bool(max_tokens) and int(output_tokens or 0) >= int(max_tokens)
+    except (TypeError, ValueError):
+        return False
+
+
 def runaway_stop(rec: "CallRecord") -> RunawayAnswer:
     """The plain stop message for a runaway record (``check_subject`` already marked it)."""
     return RunawayAnswer(f"{rec.error}. Stopped the whole run; that answer was not sent to the judges.")
@@ -166,6 +193,9 @@ def complete(
         latency_s=round(time.monotonic() - started, 3), text=getattr(result, "text", "") or "",
         purpose=purpose,
     )
+    reason = finish_reason(result)
+    if reason:
+        record.extra["finish_reason"] = reason
     if model and not same_model(model, returned_model):
         # The host's auxiliary client falls back to other routes (configured chains, then the main
         # agent model) on timeouts and capacity errors, and the result's provider field still

@@ -21,7 +21,7 @@ hermes plugins install yxssxn/skilluminati/plugin
 hermes plugins enable skilluminati
 ```
 
-This installs v0.2.1 from this repo. Hermes calls it an unreviewed source because it does not come from the Hermes catalogue. The catalogue copy (`hermes plugins install skilluminati`) stays on v0.1.0, the hackathon entry; see [CHANGELOG.md](CHANGELOG.md).
+This installs v0.2.2 from this repo. Hermes calls it an unreviewed source because it does not come from the Hermes catalogue. The catalogue copy (`hermes plugins install skilluminati`) stays on v0.1.0, the hackathon entry; see [CHANGELOG.md](CHANGELOG.md).
 
 In Hermes Desktop, also turn on **Capabilities -> Plugins -> Skilluminati** to add the Skilluminati page (the book icon in the sidebar). Then open a new chat and type:
 
@@ -59,7 +59,7 @@ A **task** is one past use that gave the Owl two answers to judge; a use whose a
 - **Heavy:** the skill adds at least twice the tokens of your median skill.
 - **Few tasks:** fewer than 10 decisive tasks (Better or Worse; Same does not count).
 - **Split decision:** the Owl leaned on answer order; treat with care.
-- **Same-model judge** (**Self-judged** on the page): the Owl is grading its own model's answers. A judge from another maker firms it up ([plugin/README.md](plugin/README.md)).
+- **Same-model judge** (**Self-judged** on the page): the Owl is grading its own model's answers. A judge from another maker firms it up ([plugin/README.md](plugin/README.md)). A judge from the same maker (Haiku judging Opus) gets no flag but is still grading its own family's answers.
 - **Skill changed:** the skill file differs from the one tested. **Stale:** you now use a different model.
 
 ### Results on the author's machine
@@ -99,7 +99,7 @@ This is the same-vs-same check: on up to 4 tasks in every run (three early runs 
 
 On the author's machine, over 11 finished runs, the Owl made a firm pick **37 of 59 times (63%)**: the first answer 15 times and the second 22 times, with Same 22 times. That is Opus 5.5 judging its own answers, on a small base, and it is why runs add up and close results read No clear difference yet. Your own figure appears from your second run on (8 pairs or more), as "Same-vs-same: a firm pick N of M times". A judge from another maker may do better; nobody has measured that here yet.
 
-`/skilluminati selftest` is the other check, like the test button on a smoke alarm. It plants three made-up skills (one that helps, one with wrong rules, one that says nothing useful), marked by script. If the Owl cannot sort them, do not trust it on yours. Here a planted skill is Unproven unless the result passes a standard statistical test at 95% confidence, stricter than the everyday verdict.
+`/skilluminati selftest` is the other check, like the test button on a smoke alarm. It plants three made-up skills (one that helps, one with wrong rules, one that says nothing useful), marked by script. If the Owl cannot sort them, do not trust it on yours. Run it again after you change `judge.model`, before you trust any result: its "Judge room" row also fails when the judge runs out of room (`judge.max_tokens`, default 1024). Here a planted skill is Unproven unless the result passes a standard statistical test at 95% confidence, stricter than the everyday verdict.
 
 ## What it cannot tell you
 
@@ -133,7 +133,7 @@ python -m pip install pytest fastapi
 python -m pytest -q $(grep -v '^#' tests/PUBLIC.txt)
 ```
 
-On a fresh copy of this repo, with FastAPI installed as CI does and Node 20.19 or newer on the PATH, that gives 849 passed and 4 skipped. Without Node, the three tests that run the page script also skip: 846 passed and 7 skipped. The other 4 need development files that are not in this repo.
+On a fresh copy of this repo, with FastAPI installed as CI does and Node 20.19 or newer on the PATH, that gives 866 passed and 4 skipped. Without Node, the three tests that run the page script also skip: 863 passed and 7 skipped. The other 4 need development files that are not in this repo.
 
 ## Credits and licences
 

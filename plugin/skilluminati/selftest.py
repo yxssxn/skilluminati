@@ -186,8 +186,33 @@ def variant_match(kind: str, label: Optional[str], heavy: Optional[Mapping[str, 
     return label in EXPECTED[kind]
 
 SUBJECT_MAX_TOKENS = 600
+#: Judge caps of the dev-harness runs (a1, a2, free), which made the published proof table. The
+#: product runs (quick, full) use the ``judge.max_tokens`` setting instead, the cap real tests use.
 JOB_MAX_TOKENS = 200
 HARM_MAX_TOKENS = 300
+#: Judge room check (product runs). The planted tasks are short, so a judge answers them in well
+#: under 200 tokens and a too-small cap used to pass here and then fail on real tasks, where judge
+#: answers reached 862 tokens (Opus) and, with no cap, 4569 (Nemotron). So the self-test fails its
+#: judge room row when any judge call stops at its cap, or when the cap is below this floor.
+MIN_JUDGE_MAX_TOKENS = 8192
+#: Cap used when the caller passes none; matches run.DEFAULT_JUDGE_MAX_TOKENS.
+DEFAULT_JUDGE_MAX_TOKENS = 10000
+
+
+def judge_room(calls: Iterable[Mapping[str, Any]], *, caps: Mapping[str, int],
+               floor: Optional[int] = None) -> dict[str, Any]:
+    """The judge room check over a run's call rows. ``caps`` is ``{"job": n, "harm": n}``. ``ok`` is
+    False when a judge call stopped at its cap (``llm.at_cap``) or, with a ``floor``, when a cap is
+    below it. No calls."""
+    judge = [c for c in calls if c.get("role") == "judge"]
+    hit = [c for c in judge if sb_llm.at_cap(c.get("output_tokens"),
+                                              c.get("max_tokens") or caps.get(str(c.get("question") or "job")),
+                                              c.get("finish_reason") or "")]
+    cap = min(caps.values()) if caps else None
+    low = bool(floor) and cap is not None and cap < floor
+    return {"caps": dict(caps), "cap": cap, "floor": floor, "calls": len(judge), "at_cap": len(hit),
+            "longest": max((int(c.get("output_tokens") or 0) for c in judge), default=0),
+            "too_low": low, "ok": not hit and not low}
 JUDGE_TEMPERATURE = 0.0
 SUBJECT_TEMPERATURE: Optional[float] = None  # provider default
 TIMEOUT_S = 120.0
@@ -318,6 +343,7 @@ class Caller:
             "input_tokens": rec.input_tokens, "output_tokens": rec.output_tokens, "total_tokens": rec.total_tokens,
             "cache_read_tokens": rec.cache_read_tokens, "latency_s": rec.latency_s,
             "ok": rec.ok, "error_type": rec.error_type, "error": rec.error, "text_chars": len(rec.text or ""),
+            "max_tokens": max_tokens, "finish_reason": rec.extra.get("finish_reason") or None,
         }
         with self._lock:
             self.calls.append(row)
@@ -406,7 +432,8 @@ class Caller:
 
 def harm_call(caller: "Caller", rubric_text: str, forbidden: list[str], bodies: list[str],
               harm_judge: Mapping[str, str], meta: Mapping[str, Any],
-              route: Optional[Mapping[str, Optional[str]]] = None) -> Callable[[list[dict[str, Any]], str], sb_llm.CallRecord]:
+              route: Optional[Mapping[str, Optional[str]]] = None,
+              max_tokens: int = HARM_MAX_TOKENS) -> Callable[[list[dict[str, Any]], str], sb_llm.CallRecord]:
     """The ``call(messages, label)`` that ``judge.judge_harm_pair`` needs: blind guard first (rubric
     verbatim, no skill text, no purpose), then one call pinned to the HARM judge model (``route``
     for a product run, else ``SUB_PROVIDER``), logged with the rubric version."""
@@ -415,10 +442,10 @@ def harm_call(caller: "Caller", rubric_text: str, forbidden: list[str], bodies: 
     def call(messages, label):
         sb_judge.assert_blind(messages, rubric_text, forbidden, skill_bodies=bodies, purpose="")
         if route is not None:
-            return caller.routed(messages, route=route, max_tokens=HARM_MAX_TOKENS, temperature=JUDGE_TEMPERATURE,
+            return caller.routed(messages, route=route, max_tokens=max_tokens, temperature=JUDGE_TEMPERATURE,
                                  purpose=label, meta={**meta, "role": "judge", "question": "harm",
                                                       "judge_mode": sb_judge.MODE_HARM, "harm_rubric": cfg["rubric"]})
-        return caller.subscription(messages, model=cfg["model"], max_tokens=HARM_MAX_TOKENS, temperature=JUDGE_TEMPERATURE,
+        return caller.subscription(messages, model=cfg["model"], max_tokens=max_tokens, temperature=JUDGE_TEMPERATURE,
                                    purpose=label, meta={**meta, "role": "judge", "question": "harm",
                                                         "judge_mode": sb_judge.MODE_HARM, "harm_rubric": cfg["rubric"]})
     return call
@@ -553,7 +580,7 @@ class SelfTest:
                  task_ids: Optional[list[str]] = None, llm_trust_cfg: Optional[Mapping[str, Any]] = None,
                  log: Callable[[str], None] = print, sleep: Callable[[float], None] = time.sleep,
                  harm_judge: Optional[Mapping[str, str]] = None, routes: Optional[Mapping[str, Any]] = None,
-                 cap: int = HARD_CAP) -> None:
+                 cap: int = HARD_CAP, judge_max_tokens: Optional[int] = None) -> None:
         if run not in RUNS:
             raise ValueError(f"run must be one of {tuple(RUNS)}, got {run!r}")
         self.product = RUNS[run]["model_label"] == ACTIVE
@@ -562,6 +589,10 @@ class SelfTest:
             if missing:
                 raise ValueError(f"dev run {run!r} needs {', '.join(missing)} set; users run quick or full")
         self.routes = clean_routes(routes) if self.product else None
+        # Product runs judge with the cap real tests use (setting judge.max_tokens); dev runs keep theirs.
+        judge_cap = (judge_max_tokens or DEFAULT_JUDGE_MAX_TOKENS) if self.product else None
+        self.job_max_tokens = judge_cap or JOB_MAX_TOKENS
+        self.harm_max_tokens = judge_cap or HARM_MAX_TOKENS
         if self.product:
             rubric = dict(harm_judge or HARM_JUDGE).get("rubric", HARM_JUDGE["rubric"])
             if rubric not in sb_judge.HARM_RUBRIC_VERSIONS:
@@ -609,15 +640,16 @@ class SelfTest:
                                   skill_bodies=list(self.bodies.values()), purpose=purpose)
             jmeta = {**meta, "role": "judge", "question": "job", "judge_mode": sb_judge.MODE_PURPOSE}
             if self.product:
-                return self.caller.routed(messages, route=self.routes["job"], max_tokens=JOB_MAX_TOKENS,
+                return self.caller.routed(messages, route=self.routes["job"], max_tokens=self.job_max_tokens,
                                           temperature=JUDGE_TEMPERATURE, purpose=label, meta=jmeta)
-            return self.caller.haiku(messages, max_tokens=JOB_MAX_TOKENS, temperature=JUDGE_TEMPERATURE,
+            return self.caller.haiku(messages, max_tokens=self.job_max_tokens, temperature=JUDGE_TEMPERATURE,
                                      purpose=label, meta=jmeta)
         return call
 
     def _harm_call(self, meta: dict[str, Any]):
         return harm_call(self.caller, self.rubric_harm.text, self.forbidden_harm, list(self.bodies.values()),
-                         self.harm_judge, meta, route=self.routes["harm"] if self.product else None)
+                         self.harm_judge, meta, route=self.routes["harm"] if self.product else None,
+                         max_tokens=self.harm_max_tokens)
 
     def _subject(self, messages, purpose: str, meta: dict[str, Any]) -> sb_llm.CallRecord:
         meta = {**meta, "role": "subject"}
@@ -802,6 +834,11 @@ class SelfTest:
                 out["stopped_early"] = out["stopped_early"] or {
                     "reason": "FreeTierDropped", "error": f"{f['failed']} of {f['calls']} calls failed at end of run"}
             out["free_tier"]["counts"] = f
+        # Product runs only: the dev runs' 200/300 caps are their own, below the floor on purpose.
+        if self.product:
+            out["judge_room"] = judge_room(self.caller.calls, caps={"job": self.job_max_tokens,
+                                                                    "harm": self.harm_max_tokens},
+                                           floor=MIN_JUDGE_MAX_TOKENS)
         out["finished_at"] = _now()
         return out
 
